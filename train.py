@@ -1,17 +1,41 @@
-"""Train the model.  python train.py --data data/train --epochs 5"""
-import argparse
 
-from core.model import MODEL_PATH
-from core.train import train
+import argparse
+import tensorflow as tf
+
+from core.train import train_model
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Train the DR grading model.")
-    parser.add_argument("--data", default="data/train", help="Folder with subfolders 0-4")
-    parser.add_argument("--epochs", type=int, default=5)
+    parser = argparse.ArgumentParser(
+        description="Train and compare improved CNN models."
+    )
+
+    parser.add_argument("--data", default="data/train")
+    parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--fine-tune-epochs", type=int, default=5)
+
     args = parser.parse_args()
-    train(args.data, epochs=args.epochs)
-    print(f"Model saved to {MODEL_PATH}")
+
+    model_names = [
+        "ResNet50",
+        "DenseNet121",
+        "EfficientNetB0"
+    ]
+
+    for name in model_names:
+        print(f"\nStarting improved training: {name}")
+
+        model = train_model(
+            name,
+            args.data,
+            epochs=args.epochs,
+            fine_tune_epochs=args.fine_tune_epochs
+        )
+
+        del model
+        tf.keras.backend.clear_session()
+
+    print("\nAll improved models completed!")
 
 
 if __name__ == "__main__":

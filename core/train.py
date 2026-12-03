@@ -1,55 +1,116 @@
+
 import os
+import tensorflow as tf
+from sklearn.utils.class_weight import compute_class_weight
 
-from .model import IMG_SIZE, MODEL_PATH, build_model
+from .cnn_models import build_model
+from .model import IMG_SIZE
 
-
-def class_weights(data_dir, num_classes=5):
-    """Weights inversely proportional to each grade's image count, so rare grades count more."""
-    counts = []
-    for i in range(num_classes):
-        folder = os.path.join(data_dir, str(i))
-        files = [f for f in os.listdir(folder) if os.path.isfile(os.path.join(folder, f))]
-        counts.append(max(len(files), 1))
-    total = sum(counts)
-    weights = {i: total / (num_classes * c) for i, c in enumerate(counts)}
-    return weights, counts
+NUM_CLASSES = 5
 
 
-def train(data_dir, epochs=10, fine_tune_epochs=5, batch_size=32, model_path=MODEL_PATH):
-    import tensorflow as tf
+def train_model(model_name, data_dir, epochs=10, fine_tune_epochs=5):
 
-    common = dict(image_size=(IMG_SIZE, IMG_SIZE), batch_size=batch_size,
-                  validation_split=0.2, seed=42)
-    train_ds = tf.keras.utils.image_dataset_from_directory(data_dir, subset="training", **common)
-    val_ds = tf.keras.utils.image_dataset_from_directory(data_dir, subset="validation", **common)
+    print(f"\nPreparing {model_name}...")
+
+    common = dict(
+        validation_split=0.2,
+        seed=42,
+        image_size=(IMG_SIZE, IMG_SIZE),
+        batch_size=8,
+        label_mode="categorical"
+    )
+
+    train_ds = tf.keras.utils.image_dataset_from_directory(
+        data_dir, subset="training", **common
+    )
+
+    val_ds = tf.keras.utils.image_dataset_from_directory(
+        data_dir, subset="validation", **common
+    )
 
     if train_ds.class_names != [str(i) for i in range(5)]:
-        raise ValueError(f"Expected folders 0, 1, 2, 3, 4 inside {data_dir}, "
-                         f"found: {train_ds.class_names}")
+        raise ValueError("Expected class folders 0, 1, 2, 3, 4")
 
-    weights, counts = class_weights(data_dir)
-    print(f"Images per grade: {counts}")
+    labels = []
+    for _, y in train_ds:
+        labels.extend(tf.argmax(y, axis=1).numpy())
 
-    model = build_model()
+    weights = compute_class_weight(
+        class_weight="balanced",
+        classes=__import__("numpy").array(range(NUM_CLASSES)),
+        y=labels
+    )
 
-    # Stage 1: train only the new top layers (backbone frozen)
-    model.compile(optimizer=tf.keras.optimizers.Adam(1e-3),
-                  loss="sparse_categorical_crossentropy",
-                  metrics=["accuracy"])
-    model.fit(train_ds, validation_data=val_ds, epochs=epochs, class_weight=weights)
+    class_weights = {i: float(weights[i]) for i in range(NUM_CLASSES)}
 
-    # Stage 2: unfreeze the last 30 backbone layers and fine-tune with a small learning rate
-    base = next(layer for layer in model.layers if isinstance(layer, tf.keras.Model))
+    augmentation = tf.keras.Sequential([
+        tf.keras.layers.RandomFlip("horizontal"),
+        tf.keras.layers.RandomRotation(0.05),
+        tf.keras.layers.RandomZoom(0.1)
+    ])
+
+    train_ds = train_ds.map(
+        lambda x, y: (augmentation(x, training=True), y)
+    )
+
+    model = build_model(model_name)
+
+    callbacks = [
+        tf.keras.callbacks.EarlyStopping(
+            monitor="val_loss",
+            patience=3,
+            restore_best_weights=True
+        )
+    ]
+
+    # Stage 1: Train classification layers
+    model.fit(
+        train_ds,
+        validation_data=val_ds,
+        epochs=epochs,
+        class_weight=class_weights,
+        callbacks=callbacks
+    )
+
+    # Stage 2: Fine-tune the final CNN layers
+    base = next(
+        layer for layer in model.layers
+        if isinstance(layer, tf.keras.Model)
+    )
+
     base.trainable = True
+
     for layer in base.layers[:-30]:
         layer.trainable = False
 
-    model.compile(optimizer=tf.keras.optimizers.Adam(1e-5),
-                  loss="sparse_categorical_crossentropy",
-                  metrics=["accuracy"])
-    history = model.fit(train_ds, validation_data=val_ds, epochs=fine_tune_epochs,
-                        class_weight=weights)
+    # Keep Batch Normalization layers frozen
+    for layer in base.layers:
+        if isinstance(layer, tf.keras.layers.BatchNormalization):
+            layer.trainable = False
 
-    os.makedirs(os.path.dirname(model_path), exist_ok=True)
-    model.save(model_path)
-    return history
+    model.compile(
+        optimizer=tf.keras.optimizers.Adam(learning_rate=0.00001),
+        loss="categorical_crossentropy",
+        metrics=["accuracy"]
+    )
+
+    model.fit(
+        train_ds,
+        validation_data=val_ds,
+        epochs=fine_tune_epochs,
+        class_weight=class_weights,
+        callbacks=callbacks
+    )
+
+    os.makedirs("models", exist_ok=True)
+
+    save_path = os.path.join(
+        "models", model_name.lower() + "_improved.keras"
+    )
+
+    model.save(save_path)
+
+    print(f"Saved improved model: {save_path}")
+
+    return model
